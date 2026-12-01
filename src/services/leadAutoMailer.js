@@ -32,6 +32,46 @@ const HOURS = { startHour: 9, endHour: 17, days: [1, 2, 3, 4, 5] };
 const IST = 330 * 60 * 1000;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+// Country code (email / website ending) → time zone, for leads whose country is
+// missing or "Global". Generic endings (.com, .net …) don't tell us anything.
+const TLD_TZ = {
+  in: "Asia/Kolkata", vn: "Asia/Ho_Chi_Minh", my: "Asia/Kuala_Lumpur", sg: "Asia/Singapore", id: "Asia/Jakarta",
+  th: "Asia/Bangkok", ph: "Asia/Manila", bd: "Asia/Dhaka", np: "Asia/Kathmandu", lk: "Asia/Colombo", pk: "Asia/Karachi",
+  cn: "Asia/Shanghai", hk: "Asia/Hong_Kong", tw: "Asia/Taipei", jp: "Asia/Tokyo", kr: "Asia/Seoul", ae: "Asia/Dubai",
+  sa: "Asia/Riyadh", qa: "Asia/Qatar", kw: "Asia/Kuwait", om: "Asia/Muscat", bh: "Asia/Bahrain", tr: "Europe/Istanbul",
+  ru: "Europe/Moscow", ua: "Europe/Kyiv", pl: "Europe/Warsaw", de: "Europe/Berlin", nl: "Europe/Amsterdam",
+  be: "Europe/Brussels", fr: "Europe/Paris", es: "Europe/Madrid", pt: "Europe/Lisbon", it: "Europe/Rome",
+  ch: "Europe/Zurich", at: "Europe/Vienna", dk: "Europe/Copenhagen", se: "Europe/Stockholm", no: "Europe/Oslo",
+  fi: "Europe/Helsinki", gr: "Europe/Athens", ro: "Europe/Bucharest", bg: "Europe/Sofia", cz: "Europe/Prague",
+  hu: "Europe/Budapest", lt: "Europe/Vilnius", lv: "Europe/Riga", ee: "Europe/Tallinn", uk: "Europe/London",
+  ie: "Europe/Dublin", za: "Africa/Johannesburg", eg: "Africa/Cairo", ma: "Africa/Casablanca", ke: "Africa/Nairobi",
+  ng: "Africa/Lagos", au: "Australia/Sydney", nz: "Pacific/Auckland", ca: "America/Toronto", mx: "America/Mexico_City",
+  br: "America/Sao_Paulo", ar: "America/Argentina/Buenos_Aires", cl: "America/Santiago", co: "America/Bogota",
+};
+// Words in the address/city that give the place away.
+const PLACE_TZ = [
+  [/\b(hcmc|ho chi minh|saigon|hanoi|ha noi|viet ?nam|binh|da nang|hai phong)\b/i, "Asia/Ho_Chi_Minh"],
+  [/\b(kuala lumpur|malaysia|selangor|penang|johor)\b/i, "Asia/Kuala_Lumpur"],
+  [/\b(dhaka|bangladesh|chittagong)\b/i, "Asia/Dhaka"],
+  [/\b(kathmandu|nepal)\b/i, "Asia/Kathmandu"],
+  [/\b(dubai|abu dhabi|sharjah|uae)\b/i, "Asia/Dubai"],
+  [/\b(india|mumbai|delhi|bengaluru|bangalore|chennai|kochi|cochin|kolkata|hyderabad|pune|ahmedabad|karnataka|kerala)\b/i, "Asia/Kolkata"],
+];
+const tldOf = (s) => (String(s || "").toLowerCase().match(/\.([a-z]{2})(?:[/:]|$)/) || [])[1];
+
+/** Buyer's time zone: importer/country first, then email/website ending, address, else India. */
+function timezoneFor(importer, lead, email) {
+  const r = R.resolveTimezone(importer);
+  if (r.source !== "default") return r.tz;
+  for (const v of [email, importer.website, lead?.website]) {
+    const tz = TLD_TZ[tldOf(v)];
+    if (tz) return tz;
+  }
+  const text = [lead?.address, lead?.city, lead?.state, importer.address].filter(Boolean).join(" ");
+  for (const [re, tz] of PLACE_TZ) if (re.test(text)) return tz;
+  return "Asia/Kolkata"; // our own office hours — never a 3 AM send to an unknown place
+}
+
 let ticking = false;
 let timer = null;
 let nextAllowedAt = 0;
@@ -126,7 +166,7 @@ async function tick({ now = new Date() } = {}) {
 
     const candidates = (await findCandidates({ now })).filter((c) => !c.reason);
     // First one that is in its business hours right now.
-    const pick = candidates.find((c) => R.isWithinHours(now, R.resolveTimezone(c.importer).tz, HOURS));
+    const pick = candidates.find((c) => R.isWithinHours(now, timezoneFor(c.importer, c.lead, c.email), HOURS));
     if (!pick) {
       lastResult = candidates.length ? `${candidates.length} due, waiting for their business hours` : "nothing due";
       return { skipped: lastResult };
@@ -183,4 +223,4 @@ function startLeadAutoMailer() {
   console.log("[LeadAutoEmail] started (checks every 5 min)");
 }
 
-module.exports = { getConfig, setConfig, getStatus, tick, findCandidates, startLeadAutoMailer };
+module.exports = { timezoneFor, getConfig, setConfig, getStatus, tick, findCandidates, startLeadAutoMailer };

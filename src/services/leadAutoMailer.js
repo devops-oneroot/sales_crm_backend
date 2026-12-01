@@ -91,6 +91,7 @@ async function findCandidates({ limit = 200, now = new Date() } = {}) {
     row.email = String(importer?.email || leadEmail).trim().toLowerCase();
     if (!row.email || !EMAIL_RE.test(row.email)) { row.reason = "No email address"; continue; }
     if (isPlaceholderEmail(row.email)) { row.reason = "Placeholder email"; continue; }
+    if (/@oneroot\.(farm|in|com)$/i.test(row.email)) { row.reason = "Our own email address"; continue; }
     if (!importer) {
       // Not mirrored yet — create its importer so the email is logged and tracked.
       await syncLeadToImporter(lead, { force: true }).catch(() => {});

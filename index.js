@@ -71,6 +71,8 @@ app.use("/api/tasks", requireAuth, tasksRouter);
 app.use("/api/emails/track", emailTrackingRouter);
 app.use("/api/emails", requireAuth, emailsRouter);
 app.use("/api/linkedin-outreach", requireAuth, require("./src/routes/linkedinOutreach"));
+app.use("/api/lead-auto-email", requireAuth, require("./src/routes/leadAutoEmail"));
+app.use("/api/lead-linkedin-finder", requireAuth, require("./src/routes/leadLinkedInFinder"));
 app.use("/api/people-finder", requireAuth, require("./src/routes/peopleFinder"));
 app.use("/api/linkedin", requireAuth, linkedinRouter);
 // Unsubscribe links in outreach emails must work without logging in.
@@ -108,6 +110,8 @@ async function start() {
     // startOutreachScheduler();
     // LinkedIn messages queued from the CRM go out slowly via Unipile.
     require("./src/services/unipileService").startLinkedInSender();
+    require("./src/services/leadAutoMailer").startLeadAutoMailer();
+    require("./src/services/leadLinkedInFinder").startLeadLinkedInFinder();
 
     app.listen(PORT, () => {
       console.log(

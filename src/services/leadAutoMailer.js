@@ -1,0 +1,185 @@
+/**
+ * Lead follow-up auto-mailer — no human needed.
+ *
+ * Every 5 minutes it reads the leads whose follow-up date is due and that we have
+ * never emailed, and sends each one the standard personalised outreach email
+ * (same template, tracking logo, brochure and CC as the one-click send).
+ *
+ * Guard rails:
+ *  - max N emails a day (IST day, default 4), random 20–60 min gap between sends
+ *  - only in the recipient's business hours (Mon–Fri 9–17 their time)
+ *  - skips placeholder / invalid / bounced / suppressed / unsubscribed addresses
+ *    and companies that have already written to us
+ *  - "never emailed" = no successful outbound email to that company in the CRM
+ *  - closed (won / lost) leads are skipped
+ *  - runs automatically (on by default); can be switched off in the CRM or with LEAD_AUTO_EMAIL=off
+ */
+const Lead = require("../models/Lead");
+const Importer = require("../models/Importer");
+const EmailMessage = require("../models/EmailMessage");
+const Suppression = require("../models/Suppression");
+const AppSetting = require("../models/AppSetting");
+const R = require("../lib/outreachRules");
+const { isPlaceholderEmail } = require("../lib/importerProvenance");
+const { syncLeadToImporter, importerLinkFilter } = require("./leadImporterSync");
+const { sendOneClickPersonalizedEmail } = require("./emailService");
+
+const KEY = "leadAutoEmail";
+const TICK_MS = 5 * 60 * 1000;
+const MIN_GAP_MS = 20 * 60 * 1000;
+const MAX_GAP_MS = 60 * 60 * 1000;
+const HOURS = { startHour: 9, endHour: 17, days: [1, 2, 3, 4, 5] };
+const IST = 330 * 60 * 1000;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+let ticking = false;
+let timer = null;
+let nextAllowedAt = 0;
+let lastResult = "";
+
+function istDayStart(now = new Date()) {
+  const d = new Date(now.getTime() + IST);
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) - IST);
+}
+
+async function getConfig() {
+  const doc = await AppSetting.findOne({ key: KEY }).lean();
+  const v = doc?.value || {};
+  return {
+    enabled: v.enabled !== false && process.env.LEAD_AUTO_EMAIL !== "off", // on unless switched off
+    perDay: Number(v.perDay) > 0 ? Number(v.perDay) : Number(process.env.LEAD_AUTO_EMAIL_PER_DAY) || 4,
+  };
+}
+
+async function setConfig(update, by = "") {
+  const cur = await getConfig();
+  const next = { ...cur };
+  if (update.enabled !== undefined) next.enabled = Boolean(update.enabled);
+  if (update.perDay !== undefined) {
+    const n = Number(update.perDay);
+    if (!(Number.isInteger(n) && n >= 1 && n <= 50)) throw Object.assign(new Error("Emails per day must be 1–50"), { status: 400 });
+    next.perDay = n;
+  }
+  await AppSetting.updateOne({ key: KEY }, { $set: { value: next, updatedBy: by } }, { upsert: true });
+  return next;
+}
+
+/** Emails this feature sent today (IST). */
+function sentTodayCount(now = new Date()) {
+  return EmailMessage.countDocuments({
+    direction: "outbound",
+    autoFollowUp: true,
+    createdAt: { $gte: istDayStart(now) },
+    status: { $nin: ["failed", "bounced"] },
+  });
+}
+
+/** Leads due for follow-up that have never been emailed — with why each is/isn't sendable. */
+async function findCandidates({ limit = 200, now = new Date() } = {}) {
+  // Closed leads (won or lost) are never auto-emailed.
+  const leads = await Lead.find({ followUpDate: { $ne: null, $lte: now }, status: { $nin: ["closed_lost", "closed_won"] } })
+    .sort({ followUpDate: 1 })
+    .limit(limit);
+  const out = [];
+  for (const lead of leads) {
+    const row = { lead, importer: null, email: "", reason: "" };
+    out.push(row);
+    let importer = await Importer.findOne(importerLinkFilter(lead._id));
+    const leadEmail = String(lead.email || lead.contacts?.find((c) => c.email)?.email || lead.emails?.[0] || "")
+      .trim()
+      .toLowerCase();
+    row.email = String(importer?.email || leadEmail).trim().toLowerCase();
+    if (!row.email || !EMAIL_RE.test(row.email)) { row.reason = "No email address"; continue; }
+    if (isPlaceholderEmail(row.email)) { row.reason = "Placeholder email"; continue; }
+    if (!importer) {
+      // Not mirrored yet — create its importer so the email is logged and tracked.
+      await syncLeadToImporter(lead, { force: true }).catch(() => {});
+      importer = await Importer.findOne(importerLinkFilter(lead._id));
+      if (!importer) { row.reason = "Could not link to an importer record"; continue; }
+    }
+    row.importer = importer;
+    if (importer.unsubscribed) { row.reason = "Unsubscribed"; continue; }
+    if (importer.bounce_detected_at || importer.email_status === "invalid") { row.reason = "Email bounced / invalid"; continue; }
+    if (importer.reply_detected_at) { row.reason = "Already replied"; continue; }
+    if (await Suppression.isSuppressed(row.email)) { row.reason = "On suppression list"; continue; }
+    const history = await EmailMessage.findOne({
+      importerId: importer._id,
+      $or: [{ direction: "inbound" }, { direction: "outbound", status: { $nin: ["failed", "bounced"] } }],
+    })
+      .select("direction")
+      .lean();
+    if (history) { row.reason = history.direction === "inbound" ? "Already replied" : "Already emailed"; continue; }
+  }
+  return out;
+}
+
+async function tick({ now = new Date() } = {}) {
+  if (ticking) return { skipped: "already running" };
+  ticking = true;
+  try {
+    const cfg = await getConfig();
+    if (!cfg.enabled) return (lastResult = "off"), { skipped: "off" };
+    if (Date.now() < nextAllowedAt) return { skipped: "waiting for gap" };
+    const sent = await sentTodayCount(now);
+    if (sent >= cfg.perDay) return (lastResult = `daily limit reached (${sent}/${cfg.perDay})`), { skipped: "daily limit" };
+
+    const candidates = (await findCandidates({ now })).filter((c) => !c.reason);
+    // First one that is in its business hours right now.
+    const pick = candidates.find((c) => R.isWithinHours(now, R.resolveTimezone(c.importer).tz, HOURS));
+    if (!pick) {
+      lastResult = candidates.length ? `${candidates.length} due, waiting for their business hours` : "nothing due";
+      return { skipped: lastResult };
+    }
+
+    const name = pick.importer.companyName || pick.importer.importerName;
+    try {
+      const result = await sendOneClickPersonalizedEmail({
+        importerId: pick.importer._id,
+        userName: "Vasanth",
+        toEmail: pick.email !== String(pick.importer.email || "").toLowerCase() ? pick.email : undefined,
+        toName: pick.lead.contactPerson || "",
+      });
+      if (result?.email?._id) await EmailMessage.updateOne({ _id: result.email._id }, { $set: { autoFollowUp: true } });
+      nextAllowedAt = Date.now() + MIN_GAP_MS + Math.random() * (MAX_GAP_MS - MIN_GAP_MS);
+      lastResult = `sent to ${name} <${pick.email}>`;
+      console.log(`[LeadAutoEmail] ${lastResult} (${sent + 1}/${cfg.perDay} today)`);
+      return { sent: name };
+    } catch (e) {
+      // Don't hammer a broken address: wait a full gap before the next try.
+      nextAllowedAt = Date.now() + MIN_GAP_MS;
+      lastResult = `failed for ${name}: ${e.message}`;
+      console.error(`[LeadAutoEmail] ${lastResult}`);
+      return { error: e.message };
+    }
+  } finally {
+    ticking = false;
+  }
+}
+
+async function getStatus() {
+  const cfg = await getConfig();
+  const rows = await findCandidates();
+  return {
+    ...cfg,
+    sentToday: await sentTodayCount(),
+    nextAllowedAt: nextAllowedAt > Date.now() ? new Date(nextAllowedAt) : null,
+    lastResult,
+    due: rows.map((r) => ({
+      leadId: String(r.lead._id),
+      company: r.lead.company || r.lead.name || "",
+      contact: r.lead.contactPerson || "",
+      email: r.email,
+      followUpDate: r.lead.followUpDate,
+      ready: !r.reason,
+      reason: r.reason,
+    })),
+  };
+}
+
+function startLeadAutoMailer() {
+  if (timer) clearInterval(timer);
+  timer = setInterval(() => tick().catch((e) => console.error("[LeadAutoEmail] tick failed:", e.message)), TICK_MS);
+  console.log("[LeadAutoEmail] started (checks every 5 min)");
+}
+
+module.exports = { getConfig, setConfig, getStatus, tick, findCandidates, startLeadAutoMailer };

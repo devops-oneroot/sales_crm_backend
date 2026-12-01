@@ -1,7 +1,7 @@
 const express = require("express");
 const Lead = require("../models/Lead");
 const { leadFilterForRequest } = require("../lib/leadQuery");
-const { isConfigured, findPeople, revealPerson } = require("../services/apolloService");
+const { isConfigured, findPeople, revealPerson, addPersonToLead } = require("../services/apolloService");
 
 const router = express.Router();
 
@@ -51,36 +51,9 @@ router.post("/lead/:leadId/contacts", async (req, res) => {
     const lead = await findLead(req.params.leadId, req);
     if (!lead) return res.status(404).json({ message: "Lead not found" });
     const { person } = await revealPerson(req.body?.apolloId, req.userName);
-
-    const contacts = lead.contacts || [];
-    // Older leads keep their first contact in top-level fields; keep it as contact 1.
-    if (!contacts.length && (lead.contactPerson || lead.email || lead.phone)) {
-      contacts.push({
-        name: lead.contactPerson,
-        email: lead.email,
-        phone: lead.phone,
-        phones: lead.phone ? [lead.phone] : [],
-        designation: lead.designation,
-        linkedIn: lead.linkedIn,
-      });
+    if (!(await addPersonToLead(lead, person))) {
+      return res.status(409).json({ message: `${person.name} is already a contact on this lead` });
     }
-    const norm = (s) => String(s || "").trim().toLowerCase().replace(/^https?:\/\/(www\.)?/, "").replace(/\/+$/, "");
-    const exists = contacts.some(
-      (c) =>
-        (person.linkedinUrl && norm(c.linkedIn) === norm(person.linkedinUrl)) ||
-        (person.email && norm(c.email) === norm(person.email))
-    );
-    if (exists) return res.status(409).json({ message: `${person.name} is already a contact on this lead` });
-
-    contacts.push({
-      name: person.name,
-      designation: person.title,
-      email: person.email || undefined,
-      linkedIn: person.linkedinUrl || undefined,
-      otherDetails: ["Found via Apollo"],
-    });
-    lead.contacts = contacts;
-    await lead.save();
     res.json({ lead, person });
   } catch (err) {
     res.status(400).json({ message: err.message });

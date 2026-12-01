@@ -63,7 +63,7 @@ router.post("/messages", async (req, res) => {
       contactName: String(contactName || "").trim(),
       profileUrl: url,
       text: body,
-      note: String(note || "").trim().slice(0, 300) || undefined,
+      note: String(note || "").trim().slice(0, 200) || undefined,
       queuedBy: req.userName || "",
     });
     res.status(201).json(msg);

@@ -19,7 +19,8 @@ const AppSetting = require("../models/AppSetting");
 const TZ = "Asia/Kolkata";
 const START_MIN = 9 * 60 + 30; // 9:30 AM IST
 const END_MIN = 18 * 60 + 30; // 6:30 PM IST
-const NOTE_LIMIT = 300;
+// LinkedIn: 300 characters for Premium accounts, 200 for free ones. Default to the safe 200.
+const NOTE_LIMIT = Number(process.env.LINKEDIN_NOTE_LIMIT) || 200;
 
 const cfg = () => ({
   key: (process.env.UNIPILE_API_KEY || "").trim(),
@@ -159,15 +160,15 @@ const countSentToday = () =>
     sentAt: { $gte: startOfTodayIST() },
   });
 
-/** Short connection-request note (LinkedIn allows 300 characters). */
+/** Short connection-request note — fits NOTE_LIMIT; the company name is added only if it fits. */
 function defaultNote(msg) {
   const first = String(msg.contactName || "").trim().split(/\s+/)[0];
   const sender = process.env.LINKEDIN_SENDER_NAME || "Vasanth";
-  return (
+  const base =
     `Hi${first ? " " + first : ""}, I'm ${sender} from OneRoot. We export premium IPM grade turmeric, ` +
-    `contract farmed from farms in Karnataka. I'd like to connect and explore any opportunities to work together` +
-    `${msg.company ? ` with ${msg.company}` : ""}.`
-  ).slice(0, NOTE_LIMIT);
+    `contract farmed from farms in Karnataka. I'd like to connect and explore any opportunities to work together`;
+  const withCompany = msg.company ? `${base} with ${String(msg.company).trim()}.` : "";
+  return withCompany && withCompany.length <= NOTE_LIMIT ? withCompany : `${base}.`.slice(0, NOTE_LIMIT);
 }
 
 async function lookupProfile(msg) {

@@ -192,4 +192,41 @@ async function revealPerson(apolloId, userName) {
   return { person, charged: true };
 }
 
-module.exports = { isConfigured, findPeople, revealPerson, domainOf };
+const normLink = (s) => String(s || "").trim().toLowerCase().replace(/^https?:\/\/(www\.)?/, "").replace(/\/+$/, "");
+
+/**
+ * Add a revealed Apollo person to a lead's contacts (name, title, email, LinkedIn)
+ * and save. Returns false if they're already a contact.
+ */
+async function addPersonToLead(lead, person, note = "Found via Apollo") {
+  const contacts = lead.contacts || [];
+  // Older leads keep their first contact in top-level fields; keep it as contact 1.
+  if (!contacts.length && (lead.contactPerson || lead.email || lead.phone)) {
+    contacts.push({
+      name: lead.contactPerson,
+      email: lead.email,
+      phone: lead.phone,
+      phones: lead.phone ? [lead.phone] : [],
+      designation: lead.designation,
+      linkedIn: lead.linkedIn,
+    });
+  }
+  const exists = contacts.some(
+    (c) =>
+      (person.linkedinUrl && normLink(c.linkedIn) === normLink(person.linkedinUrl)) ||
+      (person.email && normLink(c.email) === normLink(person.email))
+  );
+  if (exists) return false;
+  contacts.push({
+    name: person.name,
+    designation: person.title,
+    email: person.email || undefined,
+    linkedIn: person.linkedinUrl || undefined,
+    otherDetails: [note],
+  });
+  lead.contacts = contacts;
+  await lead.save();
+  return true;
+}
+
+module.exports = { isConfigured, findPeople, revealPerson, addPersonToLead, domainOf, cleanCompanyName };

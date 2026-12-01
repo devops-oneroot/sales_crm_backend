@@ -165,6 +165,13 @@ const leadSchema = new mongoose.Schema(
       email: { type: Boolean, default: false },
       whatsapp: { type: Boolean, default: false },
     },
+    /** Background Apollo lookup of an import person's LinkedIn (see leadLinkedInFinder). */
+    linkedInLookup: {
+      at: { type: Date },
+      result: { type: String, trim: true }, // added | none_found | no_linkedin | already | error
+      note: { type: String, trim: true },
+      website: { type: String, trim: true }, // website at the time of the lookup
+    },
     followUpLog: {
       date: { type: String, trim: true },
       logged: { type: Boolean, default: false },
@@ -182,6 +189,15 @@ function mirrorToImporter(doc) {
   require("../services/duplicateService").queueScan(doc._id);
 }
 leadSchema.post("save", mirrorToImporter);
+
+// New lead (manual, CSV / Excel import, auto-created for an importer): look up an
+// import person's LinkedIn on Apollo shortly after.
+leadSchema.pre("save", function markNew() {
+  this.$locals.wasNew = this.isNew;
+});
+leadSchema.post("save", function lookUpLinkedIn(doc) {
+  if (doc?.$locals?.wasNew) require("../services/leadLinkedInFinder").nudge();
+});
 leadSchema.post("findOneAndUpdate", mirrorToImporter);
 
 module.exports = mongoose.model("Lead", leadSchema);

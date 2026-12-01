@@ -87,6 +87,7 @@ const emailMessageSchema = new mongoose.Schema(
     openCount: { type: Number, default: 0 },
     firstOpenedAt: { type: Date },
     lastOpenedAt: { type: Date },
+    autoFollowUp: { type: Boolean, default: false }, // sent by the lead follow-up auto-mailer
     isOpenAppleMpp: { type: Boolean, default: false }, // Flagged when pre-loaded by Apple Mail Privacy Protection proxy
     inferredFromClick: { type: Boolean, default: false }, // Inferred open if recipient had images disabled but clicked a link
     opens: [

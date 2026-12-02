@@ -11,23 +11,34 @@ const CONTACT_FIELDS = [
 ];
 
 /** One person can have several numbers — keep them all, de-duplicated. */
-function normalizeContactPhones(contact) {
-  const raw = Array.isArray(contact?.phones)
-    ? contact.phones
-    : [contact?.phones];
-  const all = [...raw, contact?.phone].map((p) => String(p || "").trim());
+function normalizeContactStringList(listValue, singleValue) {
+  const raw = Array.isArray(listValue) ? listValue : [listValue];
+  const all = [...raw, singleValue].map((p) => String(p || "").trim());
   return [...new Set(all.filter(Boolean))];
+}
+
+function normalizeContactPhones(contact) {
+  return normalizeContactStringList(contact?.phones, contact?.phone);
+}
+
+function normalizeContactTelephones(contact) {
+  return normalizeContactStringList(
+    contact?.telephoneNumbers,
+    contact?.telephoneNumber
+  );
 }
 
 function collectPhonesAndEmails(contacts) {
   const phones = new Set();
+  const telephoneNumbers = new Set();
   const emails = new Set();
   for (const c of contacts || []) {
     for (const p of normalizeContactPhones(c)) phones.add(p);
+    for (const t of normalizeContactTelephones(c)) telephoneNumbers.add(t);
     const e = String(c?.email || "").trim().toLowerCase();
     if (e) emails.add(e);
   }
-  return { phones, emails };
+  return { phones, telephoneNumbers, emails };
 }
 
 /**
@@ -37,13 +48,25 @@ function collectPhonesAndEmails(contacts) {
  */
 function contactDetailsLockedError(existingContacts, nextContacts) {
   const before = collectPhonesAndEmails(existingContacts);
-  if (!before.phones.size && !before.emails.size) return null;
+  if (
+    !before.phones.size &&
+    !before.telephoneNumbers.size &&
+    !before.emails.size
+  ) {
+    return null;
+  }
 
   const after = collectPhonesAndEmails(nextContacts);
 
   const lostPhone = [...before.phones].find((p) => !after.phones.has(p));
   if (lostPhone) {
     return `Phone number ${lostPhone} is already saved on this lead. Only an admin can change or remove it — you can add another number.`;
+  }
+  const lostTelephone = [...before.telephoneNumbers].find(
+    (t) => !after.telephoneNumbers.has(t)
+  );
+  if (lostTelephone) {
+    return `Telephone number ${lostTelephone} is already saved on this lead. Only an admin can change or remove it — you can add another number.`;
   }
   const lostEmail = [...before.emails].find((e) => !after.emails.has(e));
   if (lostEmail) {
@@ -115,6 +138,7 @@ function dropUnmentionedWhatsappFields(body, data) {
 module.exports = {
   CONTACT_FIELDS,
   normalizeContactPhones,
+  normalizeContactTelephones,
   contactDetailsLockedError,
   mentionsContactFields,
   dropUnmentionedFields,

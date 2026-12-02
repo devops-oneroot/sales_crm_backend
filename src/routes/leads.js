@@ -30,6 +30,7 @@ const autoSaveToday = require("../lib/autoSaveToday");
 const { attachIdleInfo } = require("../lib/leadIdle");
 const {
   normalizeContactPhones,
+  normalizeContactTelephones,
   contactDetailsLockedError,
   mentionsContactFields,
   dropUnmentionedFields,
@@ -124,11 +125,14 @@ function normalizeContactsList(contacts) {
   return contacts
     .map((c) => {
       const phones = normalizeContactPhones(c);
+      const telephoneNumbers = normalizeContactTelephones(c);
       return {
         name: String(c?.name || "").trim(),
         phones,
         // Kept in step with phones[0] so existing readers keep working.
         phone: phones[0] || "",
+        telephoneNumbers,
+        telephoneNumber: telephoneNumbers[0] || "",
         email: String(c?.email || "").trim().toLowerCase(),
         designation: String(c?.designation || "").trim(),
         linkedIn: String(c?.linkedIn || "").trim(),
@@ -139,6 +143,7 @@ function normalizeContactsList(contacts) {
       (c) =>
         c.name ||
         c.phone ||
+        c.telephoneNumber ||
         c.email ||
         c.designation ||
         c.linkedIn ||

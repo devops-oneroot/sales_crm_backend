@@ -115,41 +115,71 @@ function sentTodayCount(now = new Date()) {
 }
 
 /** Leads due for follow-up that have never been emailed — with why each is/isn't sendable. */
-async function findCandidates({ limit = 200, now = new Date() } = {}) {
+async function findCandidates({ limit = 200, now = new Date(), linkMissing = false } = {}) {
   // Closed leads (won or lost) are never auto-emailed.
   const leads = await Lead.find({ followUpDate: { $ne: null, $lte: now }, status: { $nin: ["closed_lost", "closed_won"] } })
     .sort({ followUpDate: 1 })
     .limit(limit);
+  if (!leads.length) return [];
+
+  // Everything below is loaded in bulk (a few queries, not several per lead).
+  const ids = leads.map((l) => l._id);
+  const importers = await Importer.find({
+    $or: [
+      { linked_lead_id: { $in: ids } },
+      { source_url: { $in: ids.map((id) => `manual://lead/${id}`) }, linked_lead_id: { $exists: false } },
+    ],
+  });
+  const impByLead = new Map();
+  for (const imp of importers) {
+    const leadId = imp.linked_lead_id ? String(imp.linked_lead_id) : String(imp.source_url || "").replace("manual://lead/", "");
+    if (!impByLead.has(leadId)) impByLead.set(leadId, imp);
+  }
+
   const out = [];
   for (const lead of leads) {
-    const row = { lead, importer: null, email: "", reason: "" };
+    const row = { lead, importer: impByLead.get(String(lead._id)) || null, email: "", reason: "" };
     out.push(row);
-    let importer = await Importer.findOne(importerLinkFilter(lead._id));
-    const leadEmail = String(lead.email || lead.contacts?.find((c) => c.email)?.email || lead.emails?.[0] || "")
-      .trim()
-      .toLowerCase();
-    row.email = String(importer?.email || leadEmail).trim().toLowerCase();
+    const leadEmail = String(lead.email || lead.contacts?.find((c) => c.email)?.email || lead.emails?.[0] || "");
+    row.email = String(row.importer?.email || leadEmail).trim().toLowerCase();
     if (!row.email || !EMAIL_RE.test(row.email)) { row.reason = "No email address"; continue; }
     if (isPlaceholderEmail(row.email)) { row.reason = "Placeholder email"; continue; }
     if (/@oneroot\.(farm|in|com)$/i.test(row.email)) { row.reason = "Our own email address"; continue; }
-    if (!importer) {
+    if (!row.importer) {
+      if (!linkMissing) { row.reason = "No importer record yet"; continue; } // the send round tries to create it
       // Not mirrored yet — create its importer so the email is logged and tracked.
       await syncLeadToImporter(lead, { force: true }).catch(() => {});
-      importer = await Importer.findOne(importerLinkFilter(lead._id));
-      if (!importer) { row.reason = "Could not link to an importer record"; continue; }
+      row.importer = await Importer.findOne(importerLinkFilter(lead._id));
+      if (!row.importer) { row.reason = "Could not link to an importer record"; continue; }
     }
-    row.importer = importer;
-    if (importer.unsubscribed) { row.reason = "Unsubscribed"; continue; }
-    if (importer.bounce_detected_at || importer.email_status === "invalid") { row.reason = "Email bounced / invalid"; continue; }
-    if (importer.reply_detected_at) { row.reason = "Already replied"; continue; }
-    if (await Suppression.isSuppressed(row.email)) { row.reason = "On suppression list"; continue; }
-    const history = await EmailMessage.findOne({
-      importerId: importer._id,
-      $or: [{ direction: "inbound" }, { direction: "outbound", status: { $nin: ["failed", "bounced"] } }],
-    })
-      .select("direction")
-      .lean();
-    if (history) { row.reason = history.direction === "inbound" ? "Already replied" : "Already emailed"; continue; }
+    const imp = row.importer;
+    if (imp.unsubscribed) row.reason = "Unsubscribed";
+    else if (imp.bounce_detected_at || imp.email_status === "invalid") row.reason = "Email bounced / invalid";
+    else if (imp.reply_detected_at) row.reason = "Already replied";
+  }
+
+  // Suppression list and email history, each in one query.
+  const open = out.filter((r) => !r.reason);
+  const emails = open.map((r) => r.email);
+  const suppressed = new Set(
+    (await Suppression.find({ email: { $in: [...emails, ...emails.map((e) => "@" + e.split("@")[1])] } }).select("email").lean()).map(
+      (x) => x.email
+    )
+  );
+  const impIds = open.filter((r) => r.importer).map((r) => r.importer._id);
+  const history = await EmailMessage.aggregate([
+    {
+      $match: {
+        importerId: { $in: impIds },
+        $or: [{ direction: "inbound" }, { direction: "outbound", status: { $nin: ["failed", "bounced"] } }],
+      },
+    },
+    { $group: { _id: "$importerId", inbound: { $max: { $eq: ["$direction", "inbound"] } } } },
+  ]);
+  const hist = new Map(history.map((h) => [String(h._id), h.inbound]));
+  for (const r of open) {
+    if (suppressed.has(r.email) || suppressed.has("@" + r.email.split("@")[1])) { r.reason = "On suppression list"; continue; }
+    if (r.importer && hist.has(String(r.importer._id))) r.reason = hist.get(String(r.importer._id)) ? "Already replied" : "Already emailed";
   }
   return out;
 }
@@ -164,7 +194,7 @@ async function tick({ now = new Date() } = {}) {
     const sent = await sentTodayCount(now);
     if (sent >= cfg.perDay) return (lastResult = `daily limit reached (${sent}/${cfg.perDay})`), { skipped: "daily limit" };
 
-    const candidates = (await findCandidates({ now })).filter((c) => !c.reason);
+    const candidates = (await findCandidates({ now, linkMissing: true })).filter((c) => !c.reason);
     // First one that is in its business hours right now.
     const pick = candidates.find((c) => R.isWithinHours(now, timezoneFor(c.importer, c.lead, c.email), HOURS));
     if (!pick) {

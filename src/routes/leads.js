@@ -301,6 +301,7 @@ function searchClause(term) {
       { "exportDetails.deliveryPincode": rx },
       { "contacts.name": rx },
       { "contacts.email": rx },
+      { tags: rx }, // typing a tag (e.g. "Hot", "Follow-up") finds leads with it
     ],
   };
 }

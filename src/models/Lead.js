@@ -32,6 +32,9 @@ const contactEntrySchema = new mongoose.Schema(
     /** Every number for this person; `phone` mirrors the first one. */
     phones: [{ type: String, trim: true }],
     phone: { type: String, trim: true },
+    /** Landline / telephone numbers for this person (unrestricted); `telephoneNumber` mirrors the first one. */
+    telephoneNumbers: [{ type: String, trim: true }],
+    telephoneNumber: { type: String, trim: true },
     email: { type: String, trim: true, lowercase: true },
     designation: { type: String, trim: true },
     linkedIn: { type: String, trim: true },

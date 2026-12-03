@@ -11,7 +11,7 @@
  *  - skips placeholder / invalid / bounced / suppressed / unsubscribed addresses
  *    and companies that have already written to us
  *  - "never emailed" = no successful outbound email to that company in the CRM
- *  - closed (won / lost) leads are skipped
+ *  - only leads whose product is turmeric; closed (won / lost) leads are skipped
  *  - runs automatically (on by default); can be switched off in the CRM or with LEAD_AUTO_EMAIL=off
  */
 const Lead = require("../models/Lead");
@@ -115,6 +115,23 @@ function sentTodayCount(now = new Date()) {
 }
 
 /** Leads due for follow-up that have never been emailed — with why each is/isn't sendable. */
+// Only turmeric buyers get the (turmeric) outreach email.
+const TURMERIC_RE = /turmeric|haldi|curcum/i;
+function isTurmericLead(lead, importer) {
+  // The importer's product list is what the buyer actually trades (it fills the
+  // email's "sourcing of …" line), so it decides when it has entries. The lead's
+  // product often just defaults to "Turmeric", so it only counts as a fallback.
+  const imported = (importer?.products || []).filter(Boolean);
+  const names = imported.length
+    ? imported
+    : [
+        ...(lead?.products || []).map((p) => (typeof p === "string" ? p : p?.name)),
+        lead?.product?.name,
+        lead?.exportDetails?.materialType,
+      ];
+  return names.some((x) => TURMERIC_RE.test(String(x || "")));
+}
+
 async function findCandidates({ limit = 200, now = new Date(), linkMissing = false } = {}) {
   // Closed leads (won or lost) are never auto-emailed.
   const leads = await Lead.find({ followUpDate: { $ne: null, $lte: now }, status: { $nin: ["closed_lost", "closed_won"] } })
@@ -145,6 +162,7 @@ async function findCandidates({ limit = 200, now = new Date(), linkMissing = fal
     if (!row.email || !EMAIL_RE.test(row.email)) { row.reason = "No email address"; continue; }
     if (isPlaceholderEmail(row.email)) { row.reason = "Placeholder email"; continue; }
     if (/@oneroot\.(farm|in|com)$/i.test(row.email)) { row.reason = "Our own email address"; continue; }
+    if (!isTurmericLead(lead, row.importer)) { row.reason = "Product is not turmeric"; continue; }
     if (!row.importer) {
       if (!linkMissing) { row.reason = "No importer record yet"; continue; } // the send round tries to create it
       // Not mirrored yet — create its importer so the email is logged and tracked.

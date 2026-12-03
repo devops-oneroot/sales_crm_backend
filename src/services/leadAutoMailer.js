@@ -1,8 +1,8 @@
 /**
  * Lead follow-up auto-mailer — no human needed.
  *
- * Every 5 minutes it reads the leads whose follow-up date is due and that we have
- * never emailed, and sends each one the standard personalised outreach email
+ * Every 5 minutes it reads the leads whose follow-up date is due, or that have no
+ * follow-up date, and that we have never emailed, and sends each one the standard personalised outreach email
  * (same template, tracking logo, brochure and CC as the one-click send).
  *
  * Guard rails:
@@ -132,10 +132,15 @@ function isTurmericLead(lead, importer) {
   return names.some((x) => TURMERIC_RE.test(String(x || "")));
 }
 
-async function findCandidates({ limit = 200, now = new Date(), linkMissing = false } = {}) {
+async function findCandidates({ limit = 2000, now = new Date(), linkMissing = false } = {}) {
   // Closed leads (won or lost) are never auto-emailed.
-  const leads = await Lead.find({ followUpDate: { $ne: null, $lte: now }, status: { $nin: ["closed_lost", "closed_won"] } })
-    .sort({ followUpDate: 1 })
+  // Due follow-ups first (oldest date first), then leads with no follow-up date
+  // (oldest added first). Never-emailed / turmeric checks below decide the rest.
+  const leads = await Lead.find({
+    $or: [{ followUpDate: { $lte: now } }, { followUpDate: null }],
+    status: { $nin: ["closed_lost", "closed_won"] },
+  })
+    .sort({ followUpDate: -1, createdAt: 1 })
     .limit(limit);
   if (!leads.length) return [];
 

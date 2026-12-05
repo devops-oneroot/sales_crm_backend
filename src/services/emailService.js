@@ -28,6 +28,8 @@ const EMAIL_TEMPLATES = [
         importer.contactPerson || importer.importerName || "Procurement Manager";
       const company =
         importer.companyName || importer.importerName || "your company";
+      // "Hi Rakesh," — first name of the contact; "Hi there," when we have no person.
+      const greetName = String(importer.contactPerson || "").trim().replace(/^(mr|mrs|ms|dr)\.?\s+/i, "").split(/\s+/)[0] || "there";
       const country = importer.country || "your market";
       const city = importer.city ? `${importer.city}, ` : "";
 
@@ -49,24 +51,21 @@ const EMAIL_TEMPLATES = [
 
       return {
         subject: `Direct Sourcing: ${productWanted} for ${company}`,
-        body: `Dear ${contact},
+        body: `Hi ${greetName},
 
-I am writing to you directly regarding ${company}'s sourcing and procurement of ${productWanted} in ${city}${country}.
+I'm ${senderName} from OneRoot. I'm reaching out because I understand you look after turmeric sourcing (powder and whole) for ${company}, and I think we could be a good fit.
 
-At OneRoot Farm (Karnataka, India), we contract-grow IPM-grade Turmeric across 6,000 acres with 3,000 farmers (15,000 MT season capacity), specifically cultivated to comply with EU Maximum Residue Levels (Regulation EC No 396/2005).
+A quick bit about us: we work with around 3,000 farmers across 6,000 acres, all on contract, which gives us about 15,000 MT of turmeric a season. Instead of sorting out residue problems after harvest, we deal with them in the field. Our farmers grow under IPM using our own biological inputs (fyto), and the crop is grown to meet EU maximum residue limits (EC 396/2005). The result is higher curcumin, low residues, and full traceability back to the farm.
 
-Unlike conventional supply sorted at the end, our turmeric is grown with our in-house biological inputs (fyto) for elevated curcumin, low residue profiles, and field-level traceability.
+I've attached our spec deck with the agronomy and technical details, in case it's useful.
 
-Attached is our official European Specification Deck (PDF) with full agronomy and technical parameters.
+Would you be open to a quick 10-minute call next week? I'd love to hear what you need for the upcoming season and see whether we can help.
 
-Could we schedule a brief 10-minute introductory call next week to discuss ${company}'s sourcing requirements for the upcoming harvest?
+Thanks for your time,
 
-Looking forward to your reply.
-
-Warm regards,
 ${senderName}
-International Trade & Exports Division
-OneRoot Farm | Phone: +91 96067 48773 | Email: exports@oneroot.farm | Web: https://oneroot.farm`,
+International Trade & Exports, OneRoot
++91 96067 48773 | exports@oneroot.farm | www.oneroot.farm`,
       };
     },
   },

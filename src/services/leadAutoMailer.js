@@ -22,7 +22,7 @@ const AppSetting = require("../models/AppSetting");
 const R = require("../lib/outreachRules");
 const { isPlaceholderEmail } = require("../lib/importerProvenance");
 const { syncLeadToImporter, importerLinkFilter } = require("./leadImporterSync");
-const { sendOneClickPersonalizedEmail } = require("./emailService");
+const { sendOneClickPersonalizedEmail, sendEmailReply } = require("./emailService");
 
 const KEY = "leadAutoEmail";
 const TICK_MS = 5 * 60 * 1000;
@@ -141,7 +141,12 @@ async function findCandidates({ limit = 2000, now = new Date(), linkMissing = fa
     status: { $nin: ["closed_lost", "closed_won"] },
   })
     .sort({ followUpDate: -1, createdAt: 1 })
-    .limit(limit);
+    .limit(limit)
+    // Only what the checks and the card need — full lead documents are large.
+    .select(
+      "company name contactPerson email emails contacts.email contacts.name products product exportDetails.materialType followUpDate status createdAt address city state website country"
+    )
+    .lean();
   if (!leads.length) return [];
 
   // Everything below is loaded in bulk (a few queries, not several per lead).
@@ -171,7 +176,8 @@ async function findCandidates({ limit = 2000, now = new Date(), linkMissing = fa
     if (!row.importer) {
       if (!linkMissing) { row.reason = "No importer record yet"; continue; } // the send round tries to create it
       // Not mirrored yet — create its importer so the email is logged and tracked.
-      await syncLeadToImporter(lead, { force: true }).catch(() => {});
+      const full = await Lead.findById(lead._id); // the sync needs the full document
+      if (full) await syncLeadToImporter(full, { force: true }).catch(() => {});
       row.importer = await Importer.findOne(importerLinkFilter(lead._id));
       if (!row.importer) { row.reason = "Could not link to an importer record"; continue; }
     }
@@ -207,6 +213,180 @@ async function findCandidates({ limit = 2000, now = new Date(), linkMissing = fa
   return out;
 }
 
+
+// ------------------------------------------------------------------ follow-up steps
+//
+// Step 1 = the intro email. If the buyer hasn't replied:
+//   Step 2 (follow-up)  FOLLOWUP_DAYS after step 1, in the same thread
+//   Step 3 (last email) FINAL_DAYS after step 2, offering to unsubscribe
+// Any reply, bounce, unsubscribe or suppression stops the sequence.
+const FOLLOWUP_DAYS = Number(process.env.LEAD_AUTO_EMAIL_FOLLOWUP_DAYS) || 4;
+const FINAL_DAYS = Number(process.env.LEAD_AUTO_EMAIL_FINAL_DAYS) || 5;
+const SIGNATURE = (sender) =>
+  `${sender}\nInternational Trade & Exports, OneRoot\n+91 96067 48773 | exports@oneroot.farm | www.oneroot.farm`;
+const firstName = (n) =>
+  String(n || "").trim().replace(/^(mr|mrs|ms|dr)\.?\s+/i, "").split(/\s+/)[0] || "there";
+
+function stepEmail(step, { name, company, subject, sender = "Vasanth" }) {
+  const re = /^re:/i.test(subject) ? subject : `Re: ${subject}`;
+  if (step === 2) {
+    return {
+      subject: re,
+      body: `Hi ${firstName(name)},
+
+Just following up on my note below about turmeric supply for ${company}. I know inboxes get busy, so I wanted to bring it back to the top.
+
+If turmeric (powder or whole) is on your list for the coming season, I'd be glad to send samples and our latest residue test reports, or set up a quick 10-minute call at a time that suits you.
+
+Thanks,
+
+${SIGNATURE(sender)}`,
+    };
+  }
+  return {
+    subject: re,
+    body: `Hi ${firstName(name)},
+
+I haven't heard back, so I'll assume turmeric sourcing isn't a priority for ${company} right now. No problem at all.
+
+This is my last email. If you'd rather not hear from us again, just click the unsubscribe link at the bottom of this email (or reply "unsubscribe") and we'll take you off our list.
+
+If things change later, I'm only a reply away.
+
+Thanks,
+
+${SIGNATURE(sender)}`,
+  };
+}
+
+/** Buyers due for step 2 or 3 (no reply / bounce / unsubscribe since). */
+async function findFollowUps({ now = new Date() } = {}) {
+  const sent = await EmailMessage.aggregate([
+    { $match: { autoFollowUp: true, direction: "outbound", status: { $nin: ["failed", "bounced"] } } },
+    { $sort: { createdAt: 1 } },
+    {
+      $group: {
+        _id: "$importerId",
+        step: { $max: { $ifNull: ["$autoStep", 1] } },
+        lastAt: { $last: "$createdAt" },
+        firstSubject: { $first: "$subject" },
+        to: { $last: "$recipientEmail" },
+      },
+    },
+    { $match: { step: { $lt: 3 } } },
+  ]);
+  if (!sent.length) return [];
+  const ids = sent.map((s) => s._id);
+  const [importers, inbound] = await Promise.all([
+    Importer.find({ _id: { $in: ids } }),
+    EmailMessage.distinct("importerId", { importerId: { $in: ids }, direction: "inbound" }),
+  ]);
+  const impById = new Map(importers.map((i) => [String(i._id), i]));
+  const replied = new Set(inbound.map(String));
+  const emails = sent.map((s) => String(s.to || "").toLowerCase());
+  const suppressed = new Set(
+    (await Suppression.find({ email: { $in: [...emails, ...emails.map((e) => "@" + e.split("@")[1])] } }).select("email").lean()).map(
+      (x) => x.email
+    )
+  );
+  const out = [];
+  for (const s of sent) {
+    const imp = impById.get(String(s._id));
+    const email = String(s.to || "").toLowerCase();
+    if (!imp || !email) continue;
+    if (replied.has(String(s._id)) || imp.reply_detected_at || imp.bounce_detected_at || imp.unsubscribed) continue;
+    if (suppressed.has(email) || suppressed.has("@" + email.split("@")[1])) continue;
+    if (!isTurmericLead(null, imp)) continue; // e.g. rice/corn buyers emailed by mistake earlier
+    const wait = (s.step === 1 ? FOLLOWUP_DAYS : FINAL_DAYS) * 86400000;
+    const dueAt = new Date(new Date(s.lastAt).getTime() + wait);
+    out.push({ importer: imp, email, nextStep: s.step + 1, dueAt, due: dueAt <= now, subject: s.firstSubject });
+  }
+  return out.sort((a, b) => a.dueAt - b.dueAt);
+}
+
+
+/**
+ * Every buyer the auto-mailer has emailed, with each step's send and open
+ * status and where the sequence stands (for the CRM card). Read-only.
+ */
+async function getSequence({ now = new Date() } = {}) {
+  const msgs = await EmailMessage.find({ autoFollowUp: true, direction: "outbound" })
+    .sort({ createdAt: 1 })
+    .select("importerId recipientEmail autoStep status createdAt openCount firstOpenedAt lastOpenedAt isOpenAppleMpp clickCount")
+    .lean();
+  if (!msgs.length) return [];
+  const byImp = new Map();
+  for (const m of msgs) {
+    const k = String(m.importerId);
+    if (!byImp.has(k)) byImp.set(k, []);
+    byImp.get(k).push(m);
+  }
+  const ids = [...byImp.keys()];
+  const [importers, inbound] = await Promise.all([
+    Importer.find({ _id: { $in: ids } }).select("companyName importerName contactPerson products unsubscribed reply_detected_at bounce_detected_at").lean(),
+    EmailMessage.aggregate([
+      { $match: { importerId: { $in: msgs.map((m) => m.importerId) }, direction: "inbound" } },
+      { $group: { _id: "$importerId", at: { $min: "$createdAt" } } },
+    ]),
+  ]);
+  const impById = new Map(importers.map((i) => [String(i._id), i]));
+  const repliedAt = new Map(inbound.map((r) => [String(r._id), r.at]));
+  const emails = [...new Set(msgs.map((m) => String(m.recipientEmail || "").toLowerCase()))];
+  const supp = await Suppression.find({ email: { $in: [...emails, ...emails.map((e) => "@" + e.split("@")[1])] } })
+    .select("email reason createdAt")
+    .lean();
+  const suppBy = new Map(supp.map((x) => [x.email, x]));
+
+  const rows = [];
+  for (const [id, list] of byImp) {
+    const imp = impById.get(id) || {};
+    const email = String(list[list.length - 1].recipientEmail || "").toLowerCase();
+    const ok = list.filter((m) => !["failed", "bounced"].includes(m.status));
+    const steps = list.map((m) => {
+      const human = (m.openCount || 0) > 0 && !m.isOpenAppleMpp;
+      return {
+        step: m.autoStep || 1,
+        sentAt: m.createdAt,
+        failed: ["failed", "bounced"].includes(m.status),
+        opened: human || (m.clickCount || 0) > 0,
+        openedAt: m.firstOpenedAt || null,
+        openCount: m.openCount || 0,
+        appleProxyOnly: Boolean(m.isOpenAppleMpp) && !(m.clickCount > 0),
+        clicked: (m.clickCount || 0) > 0,
+      };
+    });
+    const sup = suppBy.get(email) || suppBy.get("@" + email.split("@")[1]);
+    const lastStep = Math.max(1, ...ok.map((m) => m.autoStep || 1));
+    const lastAt = ok.length ? ok[ok.length - 1].createdAt : null;
+    let state, note = "", nextAt = null;
+    if (repliedAt.has(id) || imp.reply_detected_at) { state = "replied"; nextAt = null; note = repliedAt.get(id) || imp.reply_detected_at; }
+    else if (imp.unsubscribed || (sup && sup.reason === "unsubscribed")) { state = "unsubscribed"; note = sup?.createdAt || ""; }
+    else if (imp.bounce_detected_at || (sup && sup.reason === "bounced") || (ok.length === 0 && list.length)) state = "bounced";
+    else if (sup) state = "blocked";
+    else if (!isTurmericLead(null, imp)) state = "stopped_not_turmeric";
+    else if (lastStep >= 3) state = "finished";
+    else {
+      state = "waiting";
+      nextAt = new Date(new Date(lastAt).getTime() + (lastStep === 1 ? FOLLOWUP_DAYS : FINAL_DAYS) * 86400000);
+    }
+    rows.push({
+      importerId: id,
+      company: imp.companyName || imp.importerName || "",
+      contact: imp.contactPerson || "",
+      email,
+      steps,
+      lastStep,
+      state,
+      stateAt: note || null,
+      nextStep: state === "waiting" ? lastStep + 1 : null,
+      nextAt,
+      nextDue: Boolean(nextAt && nextAt <= now),
+      anyOpen: steps.some((x) => x.opened),
+    });
+  }
+  return rows.sort((a, b) => new Date(b.steps[b.steps.length - 1].sentAt) - new Date(a.steps[a.steps.length - 1].sentAt));
+}
+
 async function tick({ now = new Date() } = {}) {
   if (ticking) return { skipped: "already running" };
   ticking = true;
@@ -216,6 +396,27 @@ async function tick({ now = new Date() } = {}) {
     if (Date.now() < nextAllowedAt) return { skipped: "waiting for gap" };
     const sent = await sentTodayCount(now);
     if (sent >= cfg.perDay) return (lastResult = `daily limit reached (${sent}/${cfg.perDay})`), { skipped: "daily limit" };
+
+    // Follow-ups (steps 2 and 3) go before new intros: they're time-sensitive.
+    const follow = (await findFollowUps({ now })).filter((f) => f.due);
+    const fpick = follow.find((f) => R.isWithinHours(now, timezoneFor(f.importer, null, f.email), HOURS));
+    if (fpick) {
+      const name = fpick.importer.companyName || fpick.importer.importerName;
+      try {
+        const mail = stepEmail(fpick.nextStep, { name: fpick.importer.contactPerson, company: name, subject: fpick.subject });
+        const doc = await sendEmailReply({ importerId: fpick.importer._id, to: fpick.email, userName: "Vasanth", ...mail });
+        if (doc?._id) await EmailMessage.updateOne({ _id: doc._id }, { $set: { autoFollowUp: true, autoStep: fpick.nextStep } });
+        nextAllowedAt = Date.now() + MIN_GAP_MS + Math.random() * (MAX_GAP_MS - MIN_GAP_MS);
+        lastResult = `step ${fpick.nextStep} sent to ${name} <${fpick.email}>`;
+        console.log(`[LeadAutoEmail] ${lastResult} (${sent + 1}/${cfg.perDay} today)`);
+        return { sent: name, step: fpick.nextStep };
+      } catch (e) {
+        nextAllowedAt = Date.now() + MIN_GAP_MS;
+        lastResult = `step ${fpick.nextStep} failed for ${name}: ${e.message}`;
+        console.error(`[LeadAutoEmail] ${lastResult}`);
+        return { error: e.message };
+      }
+    }
 
     const candidates = (await findCandidates({ now, linkMissing: true })).filter((c) => !c.reason);
     // First one that is in its business hours right now.
@@ -233,7 +434,7 @@ async function tick({ now = new Date() } = {}) {
         toEmail: pick.email !== String(pick.importer.email || "").toLowerCase() ? pick.email : undefined,
         toName: pick.lead.contactPerson || "",
       });
-      if (result?.email?._id) await EmailMessage.updateOne({ _id: result.email._id }, { $set: { autoFollowUp: true } });
+      if (result?.email?._id) await EmailMessage.updateOne({ _id: result.email._id }, { $set: { autoFollowUp: true, autoStep: 1 } });
       nextAllowedAt = Date.now() + MIN_GAP_MS + Math.random() * (MAX_GAP_MS - MIN_GAP_MS);
       lastResult = `sent to ${name} <${pick.email}>`;
       console.log(`[LeadAutoEmail] ${lastResult} (${sent + 1}/${cfg.perDay} today)`);
@@ -256,6 +457,9 @@ async function getStatus() {
   return {
     ...cfg,
     sentToday: await sentTodayCount(),
+    sequence: await getSequence(),
+    followUpDays: FOLLOWUP_DAYS,
+    finalDays: FINAL_DAYS,
     nextAllowedAt: nextAllowedAt > Date.now() ? new Date(nextAllowedAt) : null,
     lastResult,
     due: rows.map((r) => ({
@@ -276,4 +480,4 @@ function startLeadAutoMailer() {
   console.log("[LeadAutoEmail] started (checks every 5 min)");
 }
 
-module.exports = { timezoneFor, getConfig, setConfig, getStatus, tick, findCandidates, startLeadAutoMailer };
+module.exports = { getSequence, stepEmail, findFollowUps, timezoneFor, getConfig, setConfig, getStatus, tick, findCandidates, startLeadAutoMailer };
